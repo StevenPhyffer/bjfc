@@ -206,6 +206,15 @@ Keep this current: the next session (human or AI) starts here. No secrets.
   `infra/terraform` are not set up yet.
 
 ## In progress / next
+- **2026-12-04: production is down — Azure disabled BJFC's subscription.** Sub `f42cbabf-…`
+  (tenant e1ec689f, BJFC's own) is a **Free Trial** (quotaId FreeTrial_2014-09-01, spending limit
+  on), state "Warned"/read-only; the web app shows `AdminDisabled` and answers 403. Nothing is
+  deleted: rg-bjfc-commandcentre still holds the web app, the B1 plan and kv-bjfc-commandcentre.
+  Fix is on BJFC's side: whoever owns billing for that subscription (Adrian, or Datalink as the
+  tenant admin) upgrades it to Pay-As-You-Go in the Azure portal. After that, check the app is
+  running and the health URL is 200; no redeploy should be needed. Steven's other "Azure
+  subscription 1" (`c86ce57e-…`, Pay-As-You-Go) is in a different tenant — not a place for
+  BJFC's app.
 - Add infra/terraform (GitHub branch protection) and authorise `id_ed25519` for runcloud.
 - Rotate the Anthropic key that was pasted into a chat session on 2026-10-26 (S6).
 - `.env.example` needs `DATA_DIR=` and `ENV_FILE=` added (Claude can't read .env* files here).

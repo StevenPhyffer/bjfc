@@ -207,8 +207,8 @@ Keep this current: the next session (human or AI) starts here. No secrets.
 
 ## In progress / next
 - **2026-12-14: project dashboards (Adrian's draft of 8 Dec: "The main difference is the projects.
-  Finance can be in the menu and can have a similar dashboard per project").** Built on
-  feat/sharepoint-connector:
+  Finance can be in the menu and can have a similar dashboard per project").** Live on
+  production (c2f5cde, 2026-12-14) — waiting for BJFC's register to be uploaded and its path set:
   - **Project Register** = a workbook on SharePoint (Projects / Milestones / Risks sheets) that
     BJFC keeps in Excel; the app only reads it. Layout + value rules: lib/projectRegister.js
     `SHEETS` (one definition used by the reader, the starter-workbook script and the tests).

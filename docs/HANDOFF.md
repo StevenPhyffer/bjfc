@@ -206,6 +206,45 @@ Keep this current: the next session (human or AI) starts here. No secrets.
   `infra/terraform` are not set up yet.
 
 ## In progress / next
+- **2026-12-14: project dashboards (Adrian's draft of 8 Dec: "The main difference is the projects.
+  Finance can be in the menu and can have a similar dashboard per project").** Built on
+  feat/sharepoint-connector:
+  - **Project Register** = a workbook on SharePoint (Projects / Milestones / Risks sheets) that
+    BJFC keeps in Excel; the app only reads it. Layout + value rules: lib/projectRegister.js
+    `SHEETS` (one definition used by the reader, the starter-workbook script and the tests).
+    Stage: Current / Closing / Completed / Terminated / Historical (Current + Closing = active;
+    Closing = "ready for archiving"). Status: On Track / At Risk / Behind Programme. Headings and
+    values are matched loosely (e.g. "% Complete", "behind", 0.91 or "91%").
+  - Site setting `sp.projectRegister` (Data sources › SharePoint › "Project register"; saving it
+    reads it at once). Read on every sync, by Refresh on the Overview, and in the background
+    when /api/portfolio is asked and the last read is >15 min old (PROJECT_REGISTER_STALE_MIN).
+    Last read kept in DATA_DIR/sp-cache/<site>.projects.json; a failed read keeps it and shows
+    the error. lib/portfolio.js joins it with project types, invoice-register rows (by project
+    code) and file counts → /api/portfolio, /api/portfolio/:code, assistant tool
+    `project_portfolio`.
+  - Pages: new Overview (hero, 6 KPI tiles, Current Projects, archive donut, milestones, risks,
+    quick actions — laid out like the draft), Current Projects (+ Milestones / Risks tabs),
+    Project Archiving, a page per project (#/project?code=…), Finance (the old Overview's
+    debtor/quote figures + a per-project table). Menu regrouped: projects / finance / documents.
+    Checked by screenshot (headless Chrome) on a local copy with a sample register, light, dark
+    and phone width.
+  - Starter workbook: `node scripts/make-project-register.js rows.json out.xlsx` (lib/xlsxWrite.js,
+    no dependencies). The pre-filled one for BJFC (50 projects: codes/names from "BJFC Project
+    List Aug 2025", DoT contract numbers and construction dates for the 7 projects the DoT list
+    names BJ-FC on, suggested type and stage with the reason in Notes) was given to Steven as
+    ~/Downloads/BJFC Project Register.xlsx — client data, not in git. Intended SharePoint path:
+    `BJFC Admin/BJ-FC Projects/BJFC Project Register.xlsx`.
+  - **Production is reading no invoices** (found 2026-12-14): BJFC moved "Accounts
+    Administration" under `BJFC_Accounts/BJ-FC_Finance_Accounts/01.GENERAL ACCOUNTS/`. The site's
+    invoiceRegister must become `BJFC_Accounts/BJ-FC_Finance_Accounts/01.GENERAL ACCOUNTS/Accounts
+    Administration/Schedule of Invoices.xlsx` (needs Steven's OK — production setting). The
+    indexed folder `BJFC_Accounts/Accounts Administration/Quotations` no longer exists either.
+    The schedule's newest dated rows look like mid-2024 — ask BJFC whether a newer one exists.
+  - Not done: DoT KZN still excluded (needs the B2 plan) — most of the draft's example projects
+    are DoT, whose files won't show until then (their register rows do); the draft's
+    "Rural Roads – Phase 2" has no code in any list; banner photo (they can supply one: CSS
+    var --pm-banner); the Finance & Commercial Registers workbook (Directors' Reports, 11 empty
+    registers) isn't read yet.
 - **2026-12-04: production is down — Azure disabled BJFC's subscription.** Sub `f42cbabf-…`
   (tenant e1ec689f, BJFC's own) is a **Free Trial** (quotaId FreeTrial_2014-09-01, spending limit
   on), state "Warned"/read-only; the web app shows `AdminDisabled` and answers 403. Nothing is

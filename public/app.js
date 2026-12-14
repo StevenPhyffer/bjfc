@@ -108,7 +108,7 @@ function route() {
   const params = new URLSearchParams(qs || "");
   const name = pages[p] ? p : "overview";
   if (cleanup) { cleanup(); cleanup = null; }
-  const navKey = name === "documents" ? (params.get("type") === "quote" ? "quotes" : params.get("type") === "invoice" ? "invoices" : params.get("area") ? `area:${params.get("area")}` : "documents") : name;
+  const navKey = name === "documents" ? (params.get("type") === "quote" ? "quotes" : params.get("type") === "invoice" ? "invoices" : params.get("area") ? `area:${params.get("area")}` : "documents") : name === "project" ? "current" : name;
   $$("#nav a, #bottom-nav a").forEach((a) => a.classList.toggle("active", a.dataset.page === navKey));
   renderAreas(name === "documents" && !params.get("type") ? { area: params.get("area"), category: params.get("category"), ptype: params.get("ptype"), project: params.get("project") } : {});
   $("#app").classList.remove("nav-open");
@@ -300,57 +300,278 @@ function askAssistant(q) {
 }
 let pendingQuestion = null;
 
+// ---------------- Projects: Overview, Current Projects, Project Archiving, one project ----------------
+// All from /api/portfolio: the Project Register on SharePoint joined with types, invoices and files.
+const STATUS_CLS = { "On Track": "good", "At Risk": "warning", "Behind Programme": "critical" };
+const MS_CLS = { Done: "good", "On Time": "good", Upcoming: "neutral", "At Risk": "warning", Late: "critical" };
+const IMPACT_CLS = { High: "critical", Medium: "warning", Low: "neutral" };
+const STAGE_CLS = { Current: "good", Closing: "warning", Completed: "neutral", Terminated: "critical", Historical: "neutral" };
+const pill = (v, map) => (v ? `<span class="badge ${map[v] || "neutral"}">${esc(v)}</span>` : `<span class="small muted">—</span>`);
+const fmonth = (s) => (s ? new Date(s).toLocaleDateString("en-ZA", { month: "short", year: "numeric" }) : "—");
+const fday = (s) => (s ? new Date(s).toLocaleDateString("en-ZA", { day: "numeric", month: "short", year: "numeric" }) : "—");
+// "8 Dec" this year, "15 Jan 2027" otherwise — for narrow tables.
+const fshort = (s) => (!s ? "—" : s.slice(0, 4) === String(new Date().getFullYear()) ? new Date(s).toLocaleDateString("en-ZA", { day: "numeric", month: "short" }) : fday(s));
+// R 48.5M, like the draft dashboard; R 850k; R 1.2bn.
+const zarCompact = (n) => (n == null ? "—" : n >= 1e9 ? `R ${(n / 1e9).toFixed(1)}bn` : n >= 1e6 ? `R ${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `R ${Math.round(n / 1e3)}k` : zar(n));
+const pct = (n, of) => (of ? `${Math.round((n / of) * 100)}% of active` : "—");
+const ago = (iso) => {
+  if (!iso) return "never";
+  const min = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  return min < 1 ? "just now" : min < 60 ? `${min} min ago` : min < 1440 ? `${Math.round(min / 60)} h ago` : `${Math.round(min / 1440)} days ago`;
+};
+const progress = (p) => (p.progress == null ? `<span class="small muted">—</span>`
+  : `<div class="prog"><b>${Math.round(p.progress)}%</b><div class="bar ${STATUS_CLS[p.status] || ""}" role="img" aria-label="${Math.round(p.progress)}% complete"><i style="width:${Math.min(100, p.progress)}%"></i></div></div>`);
+const projectLink = (code) => `#/project?code=${encodeURIComponent(code)}`;
+const siteRoot = (url) => (String(url || "").match(/^https:\/\/[^/]+\/sites\/[^/]+/) || [])[0] || "";
+const ORDER = { "Behind Programme": 0, "At Risk": 1, "On Track": 2, "": 3 };
+const byUrgency = (a, b) => ORDER[a.status || ""] - ORDER[b.status || ""] || String(a.end || "9999").localeCompare(String(b.end || "9999")) || a.code.localeCompare(b.code, "en", { numeric: true });
+
+let PORTFOLIO = null;
+const loadPortfolio = async (fresh = false) => (PORTFOLIO = await api(fresh ? "/api/portfolio/refresh" : "/api/portfolio", fresh ? { method: "POST" } : {}));
+
+// Where the figures come from, and a way to re-read the register now.
+function registerLine(p, onRefresh) {
+  const r = p.register;
+  const problems = (p.problems || []).map((x) => `<div class="small" style="color:var(--critical-ink)">${icon("alert")} ${esc(x.error)}</div>`).join("");
+  const warnings = r?.warnings?.length ? `<details class="small muted"><summary style="cursor:pointer">${r.warnings.length} thing(s) in the register to check</summary>${r.warnings.map((w) => `<div>${esc(w)}</div>`).join("")}</details>` : "";
+  const html = r
+    ? `<div class="reg-line small muted">${icon("db")}<span>From <b>${esc(r.file?.name || "the Project Register")}</b> on SharePoint · read ${esc(ago(r.readAt))}${r.file?.modified ? ` · last edited ${esc(fday(r.file.modified))}` : ""}</span>
+        <button class="btn sm" data-reg-refresh type="button">${icon("refresh")} Refresh</button>${r.file?.webUrl ? `<a class="btn sm" target="_blank" rel="noopener" href="${esc(r.file.webUrl)}">${icon("ext")} Open in Excel</a>` : ""}</div>${problems}${warnings}`
+    : `${problems}`;
+  setTimeout(() => {
+    const b = $("[data-reg-refresh]");
+    if (b) b.onclick = async () => {
+      b.disabled = true;
+      try { const fresh = await loadPortfolio(true); if (fresh.refreshErrors?.length) toast(fresh.refreshErrors[0], true); else toast("Project Register read again"); onRefresh(fresh); }
+      catch (e) { toast(e.message, true); b.disabled = false; }
+    };
+  });
+  return html;
+}
+
+const setupCard = (p) => p.configured ? "" : `<div class="callout">${icon("info")}<div><b>Connect the Project Register to switch on progress, status, milestones and risks.</b><br>
+  It's a workbook on SharePoint with a Projects, a Milestones and a Risks sheet, kept up to date by the team in Excel. ${p.registerPaths?.length ? `It's set to <span class="mono">${esc(p.registerPaths[0])}</span>, but hasn't been read yet.` : `Set its path under <a href="#/sources">Data sources › SharePoint</a> (Project register).`}
+  Until then the projects below come from the project folders.</div></div>`;
+
+function donut(a) {
+  const parts = [["Completed", a.completed, "var(--m-ram)"], ["Terminated", a.terminated, "var(--m-disk)"], ["Historical", a.historical, "var(--m-cpu)"]];
+  const C = 2 * Math.PI * 40;
+  let at = 0;
+  const gap = a.total && parts.filter(([, n]) => n).length > 1 ? 2.5 : 0;
+  const segs = parts.filter(([, n]) => n).map(([label, n, color]) => {
+    const len = (n / a.total) * C;
+    const s = `<circle cx="50" cy="50" r="40" fill="none" stroke="${color}" stroke-width="13" stroke-dasharray="${Math.max(0, len - gap)} ${C}" stroke-dashoffset="${-at}" transform="rotate(-90 50 50)"><title>${label}: ${n}</title></circle>`;
+    at += len;
+    return s;
+  }).join("");
+  return `<div class="donut"><svg viewBox="0 0 100 100" role="img" aria-label="${a.total} archived projects: ${parts.map(([l, n]) => `${n} ${l.toLowerCase()}`).join(", ")}">
+      <circle cx="50" cy="50" r="40" fill="none" stroke="var(--surface-3)" stroke-width="13"/>${segs}
+      <text x="50" y="49" text-anchor="middle" class="d-n">${a.total}</text><text x="50" y="61" text-anchor="middle" class="d-l">archived</text></svg>
+    <div class="legend">${parts.map(([label, n, color]) => `<a href="#/archive?stage=${label}"><i style="background:${color}"></i>${label}<b>${n}</b></a>`).join("")}</div></div>`;
+}
+
+const projRow = (p, cols) => `<tr class="click" data-go="${projectLink(p.code)}">${cols.map((c) => c(p)).join("")}</tr>`;
+const COL = {
+  code: { h: "Project No", f: (p) => `<td class="name">${esc(p.code)}</td>` },
+  desc: { h: "Description", f: (p) => `<td class="desc">${esc(p.name)}${p.types?.length ? `<div class="small muted">${esc(p.types.join(" · "))}</div>` : ""}</td>` },
+  client: { h: "Client / Contract", cls: "hide-sm", f: (p) => `<td class="hide-sm client">${esc(p.client || "—")}${p.contract ? `<div class="small muted ell" title="${esc(p.contract)}">${esc(p.contract)}</div>` : ""}</td>` },
+  progress: { h: "Progress", f: (p) => `<td>${progress(p)}</td>` },
+  status: { h: "Status", f: (p) => `<td class="nowrap">${pill(p.status, STATUS_CLS)}</td>` },
+  stage: { h: "Stage", cls: "hide-sm", f: (p) => `<td class="hide-sm nowrap">${pill(p.stage, STAGE_CLS)}</td>` },
+  end: { h: "End Date", f: (p) => `<td class="small nowrap">${esc(fmonth(p.end))}</td>` },
+  value: { h: "Value", cls: "num hide-sm", f: (p) => `<td class="num hide-sm">${p.value != null ? zarCompact(p.value) : "—"}</td>` },
+  invoiced: { h: "Invoiced", cls: "num hide-sm", f: (p) => `<td class="num hide-sm">${p.finance.invoiced ? zarCompact(p.finance.invoiced) : "—"}</td>` },
+  outstanding: { h: "Outstanding", cls: "num hide-sm", f: (p) => `<td class="num hide-sm">${p.finance.outstanding ? `<span${p.finance.overdue ? ' style="color:var(--critical-ink)"' : ""}>${zarCompact(p.finance.outstanding)}</span>` : "—"}</td>` },
+  files: { h: "Files", cls: "num hide-sm", f: (p) => `<td class="num small hide-sm">${p.files.toLocaleString()}</td>` },
+  view: { h: "", f: () => `<td class="small" style="text-align:right"><span class="btn sm">View</span></td>` },
+};
+const projTable = (list, keys, empty) => list.length
+  ? `<table class="t"><thead><tr>${keys.map((k) => `<th class="${COL[k].cls || ""}">${COL[k].h}</th>`).join("")}</tr></thead><tbody>${list.map((p) => projRow(p, keys.map((k) => COL[k].f))).join("")}</tbody></table>`
+  : `<div class="empty">${empty}</div>`;
+const wireRows = (root = document) => $$("[data-go]", root).forEach((el) => (el.onclick = (e) => { if (!e.target.closest("a")) location.hash = el.dataset.go; }));
+
+const msTable = (list, withProject = true) => list.length ? `<table class="t"><thead><tr><th>Date</th>${withProject ? "<th>Project</th>" : ""}<th>Milestone</th><th>Status</th></tr></thead><tbody>${list.map((m) => `
+  <tr${withProject ? ` class="click" data-go="${projectLink(m.code)}"` : ""}><td class="small nowrap">${esc(fshort(m.due))}</td>${withProject ? `<td class="name">${esc(m.code)}</td>` : ""}<td>${esc(m.milestone)}${m.notes ? `<div class="small muted">${esc(m.notes)}</div>` : ""}</td><td class="nowrap">${pill(m.state, MS_CLS)}</td></tr>`).join("")}</tbody></table>`
+  : `<div class="empty">No milestones in the register${withProject ? "" : " for this project"} yet.</div>`;
+const riskTable = (list, withProject = true) => list.length ? `<table class="t"><thead><tr>${withProject ? "<th>Project</th>" : ""}<th>Risk</th><th>Impact</th></tr></thead><tbody>${list.map((r) => `
+  <tr${withProject ? ` class="click" data-go="${projectLink(r.code)}"` : ""}>${withProject ? `<td class="name">${esc(r.code)}</td>` : ""}<td>${esc(r.risk)}${r.mitigation || r.owner ? `<div class="small muted">${esc([r.owner, r.mitigation].filter(Boolean).join(" — "))}</div>` : ""}</td><td class="nowrap">${pill(r.impact, IMPACT_CLS)}</td></tr>`).join("")}</tbody></table>`
+  : `<div class="empty">No open risks in the register${withProject ? "" : " for this project"}.</div>`;
+
+const cardHead = (title, ic, link, linkText) => `<div class="card-h navy">${icon(ic)}<h2>${title}</h2>${link ? `<div class="right"><a class="link" href="${link}">${linkText} →</a></div>` : ""}</div>`;
+
 pages.overview = () => {
-  const hr = new Date().getHours();
-  setTitle("Overview", new Date().toLocaleDateString("en-ZA", { weekday: "long", day: "numeric", month: "long", year: "numeric" }));
-  view(`
-    <div class="stack">
-      <section class="card hero">
-        <div><h2>Good ${hr < 12 ? "morning" : hr < 17 ? "afternoon" : "evening"}. What do you need to know today?</h2>
-        <p>Your AI assistant can search every file on the office PC, the file server and SharePoint — and keep an eye on the systems.</p></div>
-        <form class="ask" id="ask"><input placeholder="e.g. Pull up all invoices for Ridgeview Estates" aria-label="Ask the assistant"/><button class="btn primary">${icon("send")} Ask</button></form>
-        <div class="suggest">${SUGGESTIONS.slice(0, 4).map(([q]) => `<button data-q="${esc(q)}">${esc(q)}</button>`).join("")}</div>
-      </section>
-      <section class="grid g-4" id="kpis">${'<div class="card kpi"><div class="label">Loading…</div><div class="value">—</div></div>'.repeat(4)}</section>
-      <section class="grid g-main">
-        <div class="card"><div class="card-h"><h2>Needs attention</h2><span class="sub">Overdue invoices & system alerts</span><div class="right"><a class="btn sm" href="#/documents?type=invoice&status=overdue">All overdue</a></div></div><div class="card-b"><div class="list" id="attention"></div></div></div>
-        <div class="card"><div class="card-h"><h2>Environment</h2><div class="right"><a class="btn sm" href="#/monitor">Monitor</a></div></div><div class="card-b" id="env"></div></div>
+  setTitle("Overview", `Plan • Deliver • Archive — ${new Date().toLocaleDateString("en-ZA", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}`);
+  view(`<div class="stack pm">
+    <section class="pm-hero"><div><h2>Project Management Excellence</h2><p>Delivering infrastructure for a better tomorrow</p></div>
+      <blockquote>“Commit to the Lord whatever you do, and He will establish your plans.”<cite>Proverbs 16:3</cite></blockquote></section>
+    <div id="pm-setup"></div>
+    <section class="pm-kpis" id="pm-kpis">${'<div class="pm-kpi slate"><div><b>—</b><span>Loading…</span></div></div>'.repeat(6)}</section>
+    <section class="grid pm-row">
+      <div class="card">${cardHead("Current Projects", "hat", "#/current", "View all")}<div class="table-wrap" id="pm-current"><div class="empty">Loading…</div></div></div>
+      <div class="card">${cardHead("Project Archiving", "archive", "#/archive", "View archive")}<div class="card-b" id="pm-archive"></div></div>
+    </section>
+    <section class="grid g-3 pm-row3">
+      <div class="card">${cardHead("Milestones & Deadlines", "calendar", "#/current?view=milestones", "View schedule")}<div class="table-wrap" id="pm-ms"></div></div>
+      <div class="card">${cardHead("Project Risks", "alert", "#/current?view=risks", "View risks")}<div class="table-wrap" id="pm-risks"></div></div>
+      <div class="card">${cardHead("Quick Actions", "bolt")}<div class="qa" id="pm-qa"></div></div>
+    </section>
+    <div id="pm-reg"></div>
+  </div>`);
+  const draw = (p) => {
+    const k = p.kpis;
+    $("#pm-setup").innerHTML = setupCard(p);
+    $("#pm-kpis").innerHTML = [
+      ["navy", "hat", k.active, "Active Projects", k.newThisMonth ? `↑ ${k.newThisMonth} new this month` : "Current and closing", "#/current"],
+      ["green", "check", k.onTrack, "On Track", pct(k.onTrack, k.active), "#/current?status=On%20Track"],
+      ["amber", "alert", k.atRisk, "At Risk", pct(k.atRisk, k.active), "#/current?status=At%20Risk"],
+      ["red", "alert", k.behind, "Behind Programme", pct(k.behind, k.active), "#/current?status=Behind%20Programme"],
+      ["blue", "flag", k.nearCompletion, "Near Completion", `90%+ done · ${pct(k.nearCompletion, k.active)}`, "#/current?near=1"],
+      ["slate", "cash", k.contractValue ? zarCompact(k.contractValue) : "—", "Total Contract Value", k.valued < k.active ? `${k.valued} of ${k.active} active projects valued` : "Active projects", "#/finance"],
+    ].map(([cls, ic, n, label, foot, href]) => `<a class="pm-kpi ${cls}${String(n).length > 5 ? " long" : ""}" href="${href}">${icon(ic)}<div><b>${esc(n)}</b><span>${label}</span><small>${esc(foot)}</small></div></a>`).join("");
+    const current = (p.configured ? p.projects.filter((x) => x.active) : p.projects).slice().sort(byUrgency);
+    $("#pm-current").innerHTML = projTable(current.slice(0, 7), ["code", "desc", "client", "progress", "status", "end"], p.configured ? "No active projects in the register." : "No projects found yet.");
+    $("#pm-archive").innerHTML = `${donut(p.archive)}
+      ${p.archive.ready.length ? `<a class="ready" href="#/archive?stage=Closing">${icon("check")}<div><b>Ready for Archiving</b><span class="small">${p.archive.ready.length} project${p.archive.ready.length > 1 ? "s" : ""} pending closure approval</span></div><span class="btn sm">Review →</span></a>` : ""}`;
+    $("#pm-ms").innerHTML = msTable(p.milestones.filter((m) => m.state !== "Done").slice(0, 6));
+    $("#pm-risks").innerHTML = riskTable(p.risks.slice(0, 5));
+    const site = siteRoot(p.register?.file?.webUrl);
+    $("#pm-qa").innerHTML = [
+      [p.register?.file?.webUrl || "#/sources", "plus", "Add / Update Project", Boolean(p.register?.file?.webUrl)],
+      ["#/current?focus=1", "search", "Search Projects"],
+      [site ? `${site}/Shared%20Documents` : "", "upload", "Upload Docs", true],
+      ["#/documents?area=Projects&category=Reports%20%26%20designs", "chart", "View Reports"],
+      ["#/archive", "archive", "Manage Archive"],
+      ["#/monitor", "pulse", "System Health"],
+    ].filter(([href]) => href).map(([href, ic, label, ext]) => `<a href="${esc(href)}"${ext ? ' target="_blank" rel="noopener"' : ""}>${icon(ic)}<span>${label}</span></a>`).join("");
+    $("#pm-reg").innerHTML = registerLine(p, draw);
+    wireRows($("#view"));
+  };
+  loadPortfolio().then(draw).catch((e) => toast(e.message, true));
+};
+
+// ---------------- Current Projects (and the full schedule and risk list) ----------------
+pages.current = (params) => {
+  const tab = ["milestones", "risks"].includes(params.get("view")) ? params.get("view") : "projects";
+  setTitle("Current Projects", tab === "milestones" ? "Milestones & deadlines across all projects" : tab === "risks" ? "Open risks across all projects" : "Every active project — progress, status and finances");
+  const state = { q: params.get("q") || "", status: params.get("status") || "", type: params.get("type") || "", stage: params.get("stage") || "active", near: params.get("near") === "1" };
+  view(`<div class="stack">
+    <div class="tabs">${[["projects", "Projects"], ["milestones", "Milestones"], ["risks", "Risks"]].map(([k, l]) => `<a href="#/current${k === "projects" ? "" : `?view=${k}`}" class="${tab === k ? "active" : ""}">${l}</a>`).join("")}</div>
+    ${tab === "projects" ? `<div class="filters">
+      <input class="input" id="f-q" type="search" placeholder="Search by number, name, client or contract…" value="${esc(state.q)}"/>
+      <select class="input" id="f-stage"><option value="active">Active (current + closing)</option><option value="all">All projects</option>${["Current", "Closing", "Completed", "Terminated", "Historical"].map((s) => `<option>${s}</option>`).join("")}<option value="none">Stage not set</option></select>
+      <select class="input" id="f-status"><option value="">Any status</option>${Object.keys(STATUS_CLS).map((s) => `<option>${s}</option>`).join("")}<option value="none">No status</option></select>
+      <select class="input" id="f-type"><option value="">Any type</option></select></div>` : ""}
+    <div class="card"><div class="table-wrap" id="cp-tbl"><div class="empty">Loading…</div></div></div>
+    <div id="cp-reg"></div></div>`);
+  const draw = (p) => {
+    $("#cp-reg").innerHTML = registerLine(p, draw);
+    if (tab === "milestones") { $("#cp-tbl").innerHTML = msTable(p.milestones); return wireRows(); }
+    if (tab === "risks") { $("#cp-tbl").innerHTML = riskTable(p.risks); return wireRows(); }
+    const types = [...new Set(p.projects.flatMap((x) => x.types))];
+    const ft = $("#f-type");
+    if (ft.options.length === 1) ft.innerHTML += types.map((t) => `<option>${esc(t)}</option>`).join("");
+    if (!p.configured && state.stage === "active") state.stage = "all";
+    $("#f-stage").value = state.stage; $("#f-status").value = state.status; ft.value = state.type;
+    const q = state.q.toLowerCase();
+    const list = p.projects.filter((x) =>
+      (state.stage === "all" || (state.stage === "active" ? x.active : state.stage === "none" ? !x.stage : x.stage === state.stage))
+      && (!state.status || (state.status === "none" ? !x.status : x.status === state.status))
+      && (!state.type || x.types.includes(state.type))
+      && (!state.near || (x.progress >= 90 && x.progress < 100))
+      && (!q || [x.code, x.name, x.client, x.contract].join(" ").toLowerCase().includes(q))).sort(byUrgency);
+    $("#cp-tbl").innerHTML = `<div class="small muted" style="padding:10px 14px 0">${list.length} project${list.length === 1 ? "" : "s"}${state.near ? " · near completion (90%+)" : ""}</div>`
+      + projTable(list, ["code", "desc", "client", "stage", "progress", "status", "end", "value", "outstanding"], "No projects match.");
+    wireRows($("#cp-tbl"));
+  };
+  if (tab === "projects") {
+    const go = () => loadPortfolio().then(draw);
+    $("#f-q").oninput = () => { state.q = $("#f-q").value; PORTFOLIO && draw(PORTFOLIO); };
+    for (const [id, key] of [["#f-stage", "stage"], ["#f-status", "status"], ["#f-type", "type"]]) $(id).onchange = (e) => { state[key] = e.target.value; state.near = false; draw(PORTFOLIO); };
+    if (params.get("focus")) setTimeout(() => $("#f-q")?.focus(), 50);
+    go().catch((e) => toast(e.message, true));
+  } else loadPortfolio().then(draw).catch((e) => toast(e.message, true));
+};
+
+// ---------------- Project Archiving ----------------
+pages.archive = (params) => {
+  const stage = params.get("stage") || "";
+  setTitle("Project Archiving", "Finished projects, and those waiting for closure approval");
+  view(`<div class="stack"><section class="grid g-main">
+      <div class="card">${cardHead("Archive", "archive")}<div class="card-b" id="ar-donut"></div></div>
+      <div class="card">${cardHead("Ready for Archiving", "check")}<div class="table-wrap" id="ar-ready"></div></div></section>
+    <div class="tabs">${[["", "All archived"], ["Completed", "Completed"], ["Terminated", "Terminated"], ["Historical", "Historical"], ["Closing", "Pending closure"]].map(([k, l]) => `<a href="#/archive${k ? `?stage=${k}` : ""}" class="${stage === k ? "active" : ""}">${l}</a>`).join("")}</div>
+    <div class="card"><div class="table-wrap" id="ar-tbl"></div></div><div id="ar-reg"></div></div>`);
+  const draw = (p) => {
+    $("#ar-donut").innerHTML = donut(p.archive);
+    const ready = p.projects.filter((x) => x.stage === "Closing");
+    $("#ar-ready").innerHTML = projTable(ready, ["code", "desc", "end"], "Nothing waiting for closure approval. Set a project's Stage to Closing in the register when it's finished.");
+    const list = p.projects.filter((x) => (stage ? x.stage === stage : x.archived)).sort((a, b) => String(b.end || "").localeCompare(String(a.end || "")));
+    $("#ar-tbl").innerHTML = projTable(list, ["code", "desc", "client", "stage", "end", "value", "invoiced", "outstanding", "files"], p.configured ? "No projects here yet." : "Connect the Project Register to see archived projects.");
+    $("#ar-reg").innerHTML = registerLine(p, draw);
+    wireRows($("#view"));
+  };
+  loadPortfolio().then(draw).catch((e) => toast(e.message, true));
+};
+
+// ---------------- One project ----------------
+pages.project = (params) => {
+  const code = params.get("code") || "";
+  setTitle(code || "Project", "Loading…");
+  view(`<div class="stack" id="pj"><div class="card"><div class="empty">Loading…</div></div></div>`);
+  api(`/api/portfolio/${encodeURIComponent(code)}`).then((d) => {
+    const p = d.project;
+    const f = p.finance;
+    setTitle(`${p.code} — ${p.name}`, [p.client, p.contract].filter(Boolean).join(" · ") || (p.types?.length ? p.types.join(" · ") : "Project"));
+    const left = p.daysToEnd == null ? "" : p.daysToEnd < 0 ? `${-p.daysToEnd} days past end date` : `${p.daysToEnd} days to go`;
+    $("#pj").innerHTML = `
+      ${p.notInRegister && d.configured ? `<div class="callout">${icon("info")}<div>This project isn't in the Project Register yet, so its stage, status and progress aren't known. Add a row for <b>${esc(p.code)}</b> to the register.</div></div>` : setupCard(d)}
+      <section class="card pj-head"><div class="grow"><div class="chips">${pill(p.stage || "Stage not set", STAGE_CLS)} ${p.status ? pill(p.status, STATUS_CLS) : ""} ${(p.types || []).map((t) => `<span class="chip">${esc(t)}</span>`).join(" ")}</div>
+          ${p.manager ? `<div class="small muted">Project manager: <b>${esc(p.manager)}</b></div>` : ""}${p.notes ? `<p class="small" style="margin:6px 0 0">${esc(p.notes)}</p>` : ""}</div>
+        <div class="right"><a class="btn" href="#/documents?area=Projects&project=${encodeURIComponent(p.code)}">${icon("folder")} Files (${p.files.toLocaleString()})</a>
+          <button class="btn primary" id="pj-ask">${icon("spark")} Ask AI about this project</button></div></section>
+      <section class="grid g-4">
+        <div class="card kpi"><div class="label">Progress</div><div class="value">${p.progress != null ? `${Math.round(p.progress)}%` : "—"}</div>${p.progress != null ? `<div class="bar ${STATUS_CLS[p.status] || ""}"><i style="width:${p.progress}%"></i></div>` : `<div class="foot">Not in the register</div>`}</div>
+        <div class="card kpi"><div class="label">End date</div><div class="value">${esc(fmonth(p.end))}</div><div class="foot">${esc(left || (p.start ? `Started ${fday(p.start)}` : ""))}</div></div>
+        <div class="card kpi"><div class="label">Contract value</div><div class="value">${p.value != null ? zarCompact(p.value) : "—"}</div><div class="foot">${p.value && f.invoiced ? `<b>${Math.round((f.invoiced / p.value) * 100)}%</b> invoiced` : ""}</div></div>
+        <div class="card kpi"><div class="label">Outstanding</div><div class="value"${f.overdue ? ' style="color:var(--critical-ink)"' : ""}>${zarShort(f.outstanding)}</div><div class="foot">Invoiced <b>${zarShort(f.invoiced)}</b> · paid <b>${zarShort(f.paid)}</b>${f.overdue ? ` · <b style="color:var(--critical-ink)">${zarShort(f.overdue)} overdue</b>` : ""}</div></div>
       </section>
       <section class="grid g-2">
-        <div class="card"><div class="card-h"><h2>Open quotes</h2><span class="sub">Awaiting client response</span><div class="right"><a class="btn sm" href="#/documents?type=quote">All quotes</a></div></div><div class="card-b"><div class="list" id="openq"></div></div></div>
-        <div class="card"><div class="card-h"><h2>Recently changed files</h2><div class="right"><a class="btn sm" href="#/documents">All files</a></div></div><div class="card-b"><div class="list" id="recent"></div></div></div>
+        <div class="card">${cardHead("Milestones & Deadlines", "calendar")}<div class="table-wrap">${msTable(d.milestones, false)}</div></div>
+        <div class="card">${cardHead("Risks", "alert")}<div class="table-wrap">${riskTable(d.risks, false)}</div></div>
       </section>
-    </div>`);
-  $("#ask").onsubmit = (e) => { e.preventDefault(); const q = $("input", e.target).value.trim(); if (q) askAssistant(q); };
-  $$(".suggest button").forEach((b) => (b.onclick = () => askAssistant(b.dataset.q)));
+      <div class="card" id="finance">${cardHead("Finance", "cash", `#/documents?type=invoice&q=${encodeURIComponent(p.code)}`, "All invoices")}<div class="table-wrap">${d.invoices.length ? `<table class="t"><thead><tr><th>Invoice</th><th>Date</th><th>Description</th><th class="num">Total</th><th class="num">Balance</th><th>Status</th></tr></thead><tbody>${d.invoices.map((i) => `
+        <tr class="click" data-doc="${i.id}"><td class="name">${esc(i.meta.number)}</td><td class="small">${esc(fday(i.meta.date))}</td><td class="small">${esc(i.meta.project || "")}</td><td class="num">${zar(i.meta.total)}</td><td class="num">${i.meta.balance ? zar(i.meta.balance) : "—"}</td><td>${statusBadge(i.meta.status)}</td></tr>`).join("")}</tbody></table>`
+        : `<div class="empty">No invoices for ${esc(p.code)} in the invoice register.</div>`}</div></div>
+      <div class="card">${cardHead("Recently changed files", "folder", `#/documents?area=Projects&project=${encodeURIComponent(p.code)}`, "All files")}<div class="card-b"><div class="list">${d.recent.map((x) => `<div class="list-row" data-doc="${x.id}">${ftype(x)}<div class="grow"><div class="t">${esc(x.name)}</div><div class="meta">${esc(x.folder)}</div></div><span class="small muted">${fdate(x.modified)}</span></div>`).join("") || `<div class="empty">No files found for this project.</div>`}</div></div></div>`;
+    $("#pj-ask").onclick = () => askAssistant(`How is project ${p.code} (${p.name}) going? Summarise its progress, milestones, risks and finances, and anything I should act on.`);
+  }).catch((e) => view(`<div class="card"><div class="empty">${esc(e.message)} — <a href="#/current">back to Current Projects</a></div></div>`));
+};
 
+// ---------------- Finance (company figures, then per project) ----------------
+pages.finance = () => {
+  setTitle("Finance", "Debtors and billing — for the company and per project");
+  view(`<div class="stack">
+    <section class="grid g-4" id="fn-kpis">${'<div class="card kpi"><div class="label">Loading…</div><div class="value">—</div></div>'.repeat(4)}</section>
+    <div class="card">${cardHead("Per project", "cash")}<div class="table-wrap" id="fn-proj"><div class="empty">Loading…</div></div></div>
+    <section class="grid g-2">
+      <div class="card"><div class="card-h"><h2>Overdue invoices</h2><div class="right"><a class="btn sm" href="#/documents?type=invoice&status=overdue">All overdue</a></div></div><div class="card-b"><div class="list" id="fn-overdue"></div></div></div>
+      <div class="card"><div class="card-h"><h2>Open quotes</h2><span class="sub">Awaiting client response</span><div class="right"><a class="btn sm" href="#/documents?type=quote">All quotes</a></div></div><div class="card-b"><div class="list" id="fn-quotes"></div></div></div>
+    </section></div>`);
   const docRow = (d, right) => `<div class="list-row" data-doc="${d.id}">${ftype(d)}<div class="grow"><div class="t">${esc(d.meta?.number ? `${d.meta.number} · ${d.meta.client || ""}` : d.name)}</div><div class="meta">${esc(d.meta?.project || `${d.sourceName} › ${d.folder}`)}</div></div>${right || ""}</div>`;
-  const load = async () => {
-    const [f, overdue, openq, recent, mon] = await Promise.all([
-      api("/api/financials"), api("/api/documents?type=invoice&status=overdue&sort=overdue"), api("/api/documents?type=quote&status=open"), api("/api/documents?sort=date"), api("/api/monitor"),
-    ]);
-    $("#kpis").innerHTML = `
+  Promise.all([api("/api/financials"), loadPortfolio(), api("/api/documents?type=invoice&status=overdue&sort=overdue"), api("/api/documents?type=quote&status=open")]).then(([f, p, overdue, openq]) => {
+    $("#fn-kpis").innerHTML = `
       <div class="card kpi clickable" data-go="#/documents?type=invoice&status=unpaid"><div class="label"><span class="ic">${icon("cash")}</span>Outstanding debtors</div><div class="value">${zarShort(f.invoices.outstanding)}</div><div class="foot"><b>${f.invoices.unpaid}</b> unpaid invoices</div></div>
       <div class="card kpi clickable" data-go="#/documents?type=invoice&status=overdue"><div class="label"><span class="ic" style="background:var(--critical-bg);color:var(--critical-ink)">${icon("clock")}</span>Overdue</div><div class="value">${zarShort(f.invoices.overdueValue)}</div><div class="foot"><b>${f.invoices.overdue}</b> invoices past due date</div></div>
-      <div class="card kpi clickable" data-go="#/documents?type=quote&status=open"><div class="label"><span class="ic">${icon("quote")}</span>Open quotes</div><div class="value">${zarShort(f.quotes.openValue)}</div><div class="foot"><b>${f.quotes.open}</b> awaiting · win rate <b>${f.quotes.winRate != null ? Math.round(f.quotes.winRate * 100) + "%" : "—"}</b></div></div>
-      <div class="card kpi clickable" data-go="#/documents"><div class="label"><span class="ic">${icon("folder")}</span>Files indexed</div><div class="value">${STATUS.index?.files ?? "—"}</div><div class="foot">Billed last 90 days <b>${zarShort(f.invoices.billedLast90Days)}</b></div></div>`;
-    $$("[data-go]").forEach((el) => (el.onclick = () => (location.hash = el.dataset.go)));
-    const alertRows = mon.alerts.slice(0, 3).map((a) => `<div class="list-row" onclick="location.hash='#/monitor'"><div class="ftype" style="background:var(--${a.level}-bg);color:var(--${a.level}-ink)">${icon("pulse")}</div><div class="grow"><div class="t">${esc(a.machine)}</div><div class="meta">${esc(a.message)}</div></div><span class="badge ${a.level}">${a.level === "warning" ? "Warning" : a.level === "critical" ? "Critical" : "Serious"}</span></div>`);
-    const invRows = overdue.slice(0, 5).map((d) => docRow(d, `<div style="text-align:right"><div class="amt">${zar(d.meta.balance)}</div><div class="small" style="color:var(--critical-ink)">${d.meta.daysOverdue} days late</div></div>`));
-    $("#attention").innerHTML = [...invRows, ...alertRows].join("") || `<div class="empty">All clear 🎉</div>`;
-    $("#openq").innerHTML = openq.slice(0, 5).map((d) => docRow(d, `<div class="amt">${zar(d.meta.total)}</div>`)).join("") || `<div class="empty">No open quotes</div>`;
-    $("#recent").innerHTML = recent.slice(0, 5).map((d) => docRow(d, `<span class="small muted">${fdate(d.modified)}</span>`)).join("");
-    $("#env").innerHTML = mon.machines.map((m) => {
-      const l = m.latest || {};
-      const icn = m.kind === "local" ? "pc" : /nas/i.test(m.name) ? "nas" : "server";
-      const bad = mon.alerts.filter((a) => a.machine === m.name);
-      const worst = bad.find((a) => a.level === "critical") ? "critical" : bad.length ? "warning" : "good";
-      return `<div class="list-row" onclick="location.hash='#/monitor'" style="align-items:center"><div class="ftype">${icon(icn)}</div>
-        <div class="grow"><div style="display:flex;gap:8px;align-items:center"><div class="t">${esc(m.name)}</div></div><div class="meta">CPU ${(l.cpu ?? 0).toFixed(0)}% · Mem ${(l.memory?.percent ?? 0).toFixed(0)}%</div>${sparkline((m.history || []).map((p) => p.cpu))}</div>
-        <span class="badge ${worst}">${worst === "good" ? "Healthy" : worst === "critical" ? "Critical" : `${bad.length} warning${bad.length > 1 ? "s" : ""}`}</span></div>`;
-    }).join("");
-  };
-  load().catch((e) => toast(e.message, true));
+      <div class="card kpi clickable" data-go="#/documents?type=invoice"><div class="label"><span class="ic">${icon("invoice")}</span>Billed, last 90 days</div><div class="value">${zarShort(f.invoices.billedLast90Days)}</div><div class="foot"><b>${f.invoices.count}</b> invoices in the register</div></div>
+      <div class="card kpi clickable" data-go="#/documents?type=quote&status=open"><div class="label"><span class="ic">${icon("quote")}</span>Open quotes</div><div class="value">${zarShort(f.quotes.openValue)}</div><div class="foot"><b>${f.quotes.open}</b> awaiting · win rate <b>${f.quotes.winRate != null ? Math.round(f.quotes.winRate * 100) + "%" : "—"}</b></div></div>`;
+    const rows = p.projects.filter((x) => x.finance.invoices || x.value != null).sort((a, b) => b.finance.outstanding - a.finance.outstanding || b.finance.invoiced - a.finance.invoiced);
+    $("#fn-proj").innerHTML = rows.length ? `<table class="t"><thead><tr><th>Project</th><th>Stage</th><th class="num">Contract value</th><th class="num">Invoiced</th><th class="num">Paid</th><th class="num">Outstanding</th><th class="num">Overdue</th><th class="num">Last invoice</th></tr></thead><tbody>${rows.map((x) => `
+      <tr class="click" data-go="${projectLink(x.code)}"><td><b>${esc(x.code)}</b> <span class="small muted">${esc(x.name)}</span></td><td>${pill(x.stage, STAGE_CLS)}</td><td class="num">${x.value != null ? zarCompact(x.value) : "—"}</td><td class="num">${x.finance.invoices ? zarCompact(x.finance.invoiced) : "—"}</td><td class="num">${x.finance.invoices ? zarCompact(x.finance.paid) : "—"}</td><td class="num">${x.finance.outstanding ? zarCompact(x.finance.outstanding) : "—"}</td><td class="num"${x.finance.overdue ? ' style="color:var(--critical-ink)"' : ""}>${x.finance.overdue ? zarCompact(x.finance.overdue) : "—"}</td><td class="num small">${esc(fday(x.finance.lastInvoice))}</td></tr>`).join("")}</tbody></table>`
+      : `<div class="empty">No project has invoices in the invoice register yet.</div>`;
+    $("#fn-overdue").innerHTML = overdue.slice(0, 6).map((d) => docRow(d, `<div style="text-align:right"><div class="amt">${zar(d.meta.balance)}</div><div class="small" style="color:var(--critical-ink)">${d.meta.daysOverdue} days late</div></div>`)).join("") || `<div class="empty">Nothing overdue</div>`;
+    $("#fn-quotes").innerHTML = openq.slice(0, 6).map((d) => docRow(d, `<div class="amt">${zar(d.meta.total)}</div>`)).join("") || `<div class="empty">No open quotes</div>`;
+    wireRows($("#view"));
+  }).catch((e) => toast(e.message, true));
 };
 
 // ---------------- Assistant ----------------
@@ -653,7 +874,8 @@ pages.sources = () => {
         <div class="field full"><label>Folders to index <span class="small muted">(optional — one per line, from the library root; blank = the whole site)</span></label><textarea class="input" name="folders" rows="3" placeholder="BJFC Projects&#10;BJFC_Accounts/BJ-FC_Finance_Accounts"></textarea></div>
         <div class="field full"><label>Folders listed by name only <span class="small muted">(optional — for big or sensitive folders: files are found by name and read from SharePoint only when someone opens one; their content isn't stored here)</span></label><textarea class="input" name="listOnly" rows="2" placeholder="BJFC Admin&#10;BJFC Projects"></textarea></div>
         <div class="field full"><label>Folders to leave out <span class="small muted">(optional — one per line)</span></label><textarea class="input" name="exclude" rows="2" placeholder="BJFC Projects/DoT KZN"></textarea></div>
-        <div class="field full"><label>Invoice register <span class="small muted">(optional — path of the "schedule of invoices" workbook; its rows become the debtor figures on the Overview)</span></label><input class="input" name="invoiceRegister" placeholder="BJFC_Accounts/Accounts Administration/Schedule of Invoices.xlsx"/></div>
+        <div class="field full"><label>Invoice register <span class="small muted">(optional — path of the "schedule of invoices" workbook; its rows become the debtor figures under Finance)</span></label><input class="input" name="invoiceRegister" placeholder="BJFC_Accounts/Accounts Administration/Schedule of Invoices.xlsx"/></div>
+        <div class="field full"><label>Project register <span class="small muted">(optional — path of the Project Register workbook; it drives the Overview, Current Projects and Project Archiving)</span></label><input class="input" name="projectRegister" placeholder="BJFC Admin/BJ-FC Projects/BJFC Project Register.xlsx"/></div>
         <label class="check full"><input type="checkbox" name="agentAccess" checked/><span><b>Allow the AI agent to search this site</b><br><span class="small muted">You can switch this off at any time.</span></span></label>
         <label class="check full" id="sp-demo-row"><input type="checkbox" name="demo" id="sp-demo"/><span><b>Demo mode</b> — simulate a connection with sample libraries (no Microsoft 365 credentials needed)</span></label>
         <div class="full" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="btn primary" id="sp-btn">${icon("plus")} Connect site</button><span class="small muted" id="sp-msg"></span></div>
@@ -685,12 +907,14 @@ pages.sources = () => {
         <div class="small muted">${esc(s.siteUrl)}</div>
         <div class="small muted">${(s.availableLibraries || []).map((l) => esc(l.name)).join(" · ")}${s.syncing ? " — syncing…" : s.lastSync ? ` — ${s.syncedFiles} files (${s.textFiles ?? s.syncedFiles} with text) synced ${new Date(s.lastSync).toLocaleString()}` : ""}</div>
         ${s.lastError ? `<div class="small" style="color:var(--critical, #c0392b)">Last sync failed: ${esc(s.lastError)}</div>` : ""}
-        ${s.demo ? "" : `<details class="small" data-scope><summary class="muted" style="cursor:pointer">${(s.folders?.length || 0) + (s.listOnly?.length || 0) ? `Limited to ${[s.folders?.length ? `${s.folders.length} indexed` : "", s.listOnly?.length ? `${s.listOnly.length} by name only` : ""].filter(Boolean).join(" + ")} folder(s)` : "Whole site"}${s.exclude?.length ? ` · ${s.exclude.length} left out` : ""}${s.invoiceRegister ? " · invoice register set" : ""}</summary>
+        ${s.demo ? "" : `<details class="small" data-scope><summary class="muted" style="cursor:pointer">${(s.folders?.length || 0) + (s.listOnly?.length || 0) ? `Limited to ${[s.folders?.length ? `${s.folders.length} indexed` : "", s.listOnly?.length ? `${s.listOnly.length} by name only` : ""].filter(Boolean).join(" + ")} folder(s)` : "Whole site"}${s.exclude?.length ? ` · ${s.exclude.length} left out` : ""}${s.invoiceRegister ? " · invoice register set" : ""}${s.projectRegister ? " · project register set" : ""}</summary>
           <div class="field" style="margin-top:8px"><label>Folders to index, content searchable (one per line; blank = the whole site)</label><textarea class="input" data-folders rows="4">${esc((s.folders || []).join("\n"))}</textarea></div>
           <div class="field"><label>Folders listed by name only (content read from SharePoint when a file is opened, not stored)</label><textarea class="input" data-listonly rows="3">${esc((s.listOnly || []).join("\n"))}</textarea></div>
           <div class="field"><label>Folders to leave out</label><textarea class="input" data-exclude rows="2">${esc((s.exclude || []).join("\n"))}</textarea></div>
           <div class="field"><label>Invoice register (path of the workbook)</label><input class="input" data-register value="${esc(s.invoiceRegister || "")}"/></div>
-          <button class="btn sm" data-save-scope type="button">Save and sync</button></details>`}
+          <button class="btn sm" data-save-scope type="button">Save and sync</button>
+          <div class="field" style="margin-top:12px"><label>Project register (path of the workbook — drives the project dashboards; read again every 15 minutes)</label><input class="input" data-preg value="${esc(s.projectRegister || "")}" placeholder="BJFC Admin/BJ-FC Projects/BJFC Project Register.xlsx"/></div>
+          <button class="btn sm" data-save-preg type="button">Save and read it now</button></details>`}
         ${s.syncErrorCount ? `<details class="small muted"><summary style="cursor:pointer">${s.syncErrorCount} file(s) couldn't be read</summary>${(s.syncErrors || []).map((e) => `<div class="mono">${esc(e)}</div>`).join("")}</details>` : ""}</div>
       <div class="toggles"><label><span class="switch"><input type="checkbox" data-k="agentAccess" ${s.agentAccess ? "checked" : ""}/><span></span></span>AI access</label>
       <button class="btn sm" data-sync ${s.syncing ? "disabled" : ""}>${icon("refresh")} ${s.syncing ? "Syncing…" : "Sync"}</button><button class="btn sm ghost danger" data-del>${icon("trash")}</button></div></div>`).join("")
@@ -701,6 +925,15 @@ pages.sources = () => {
       $("[data-sync]", row).onclick = async () => { try { renderSp(await api(`/api/sharepoint/${id}/sync`, { method: "POST" })); toast("Sync started"); } catch (e) { toast(e.message, true); } };
       $("[data-del]", row).onclick = async () => { renderSp(await api(`/api/sharepoint/${id}`, { method: "DELETE" })); toast("Site disconnected"); refreshStatus(); };
       const save = $("[data-save-scope]", row);
+      const savePreg = $("[data-save-preg]", row);
+      if (savePreg) savePreg.onclick = async () => {
+        savePreg.disabled = true;
+        try {
+          renderSp(await api(`/api/sharepoint/${id}`, { method: "PATCH", body: { projectRegister: $("[data-preg]", row).value } }));
+          const p = await api("/api/portfolio");
+          toast(p.problems?.length ? p.problems[0].error : p.configured ? `Project register read: ${p.projects.length} projects` : "Project register cleared", Boolean(p.problems?.length));
+        } catch (e) { toast(e.message, true); savePreg.disabled = false; }
+      };
       if (save) save.onclick = async () => { try { renderSp(await api(`/api/sharepoint/${id}`, { method: "PATCH", body: { folders: $("[data-folders]", row).value, listOnly: $("[data-listonly]", row).value, exclude: $("[data-exclude]", row).value, invoiceRegister: $("[data-register]", row).value } })); toast("Saved; syncing"); } catch (e) { toast(e.message, true); } };
     });
     // While a site syncs, check back every few seconds (stops once this page is left).

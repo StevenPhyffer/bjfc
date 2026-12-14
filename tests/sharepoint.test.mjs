@@ -324,6 +324,40 @@ test("with a register, only its rows are invoices", async () => {
   assert.equal(docs.filter((d) => d.name === "Schedule.xlsx").length, 1);
 });
 
+test("the project register is read with every sync, on Refresh alone, and a missing one keeps the last good read", async () => {
+  const { buildRegister } = await import("../scripts/make-project-register.js");
+  const pr = await import("../lib/projectRegister.js");
+  const real = globalThis.fetch;
+  let book = buildRegister([{ code: "DOT80", description: "P242 Rehab", stage: "Current", status: "On Track", progress: 91 }]);
+  let there = true;
+  const reads = [];
+  globalThis.fetch = async (url, opts) => {
+    const u = decodeURIComponent(String(url));
+    if (/\/drives\/d1\/root:\/Admin\/Project Register\.xlsx\?/.test(u)) return there ? new Response(JSON.stringify(item("preg", "Project Register.xlsx", "/Admin"))) : new Response(JSON.stringify({ error: { message: "The resource could not be found." } }), { status: 404 });
+    if (u.endsWith("/items/preg/content")) { reads.push(u); return new Response(book); }
+    return real(url, opts);
+  };
+  const site = { ...SITE, id: "s16", projectRegister: "Admin/Project Register.xlsx" };
+  const { errors } = await sp.syncLibrary(site);
+  assert.deepEqual(errors, []);
+  let r = pr.registerFor("s16");
+  assert.deepEqual([r.projects.map((p) => [p.code, p.progress]), r.file.relPath, r.file.webUrl, r.error], [[["DOT80", 91]], "Documents/Admin/Project Register.xlsx", "https://bjfc1.sharepoint.com/Project Register.xlsx", null]);
+
+  book = buildRegister([{ code: "DOT80", description: "P242 Rehab", progress: 95 }, { code: "ETH11", description: "Illovo" }]);
+  assert.equal(await sp.refreshProjectRegister(site), null);
+  assert.deepEqual(pr.registerFor("s16").projects.map((p) => [p.code, p.progress]), [["DOT80", 95], ["ETH11", null]]);
+  assert.equal(reads.length, 2);
+
+  there = false;
+  assert.match(await sp.refreshProjectRegister(site), /Admin\/Project Register\.xlsx: project register not found/);
+  r = pr.registerFor("s16");
+  assert.deepEqual([r.projects.length, Boolean(r.error)], [2, true], "the dashboard keeps the last good read and says what's wrong");
+
+  assert.equal(await sp.refreshProjectRegister({ ...site, projectRegister: "" }), null, "nothing to read");
+  await sp.syncLibrary({ ...site, projectRegister: "" });
+  assert.equal(pr.registerFor("s16"), null, "taken off the site: forgotten");
+});
+
 test("a dropped connection or a 5xx during the listing is retried, not fatal", async () => {
   const real = globalThis.fetch;
   let drops = 2;

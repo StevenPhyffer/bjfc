@@ -11,7 +11,9 @@ import * as idx from "./lib/indexer.js";
 import { startMonitor, snapshot } from "./lib/monitor.js";
 import { runAgent, resetConversation, describeError } from "./lib/agent.js";
 import { runDemoAgent } from "./lib/demoAgent.js";
-import { testConnection, syncLibrary, appCredentialsAvailable, cleanPaths, forgetSite, canReadLive, liveText, loadSnapshot, openRemote } from "./lib/sharepoint.js";
+import { testConnection, syncLibrary, appCredentialsAvailable, cleanPaths, forgetSite, canReadLive, liveText, loadSnapshot, openRemote, refreshProjectRegister } from "./lib/sharepoint.js";
+import { portfolio, projectDetail } from "./lib/portfolio.js";
+import { registerFor } from "./lib/projectRegister.js";
 import { viewKind, viewMime } from "./lib/viewer.js";
 import { seedDemoData } from "./scripts/seed-demo-data.js";
 import * as auth from "./lib/auth.js";
@@ -67,6 +69,23 @@ async function syncSite(sp) {
   } finally {
     syncing.delete(sp.id);
     saveConfig();
+  }
+}
+// Sites with a Project Register set, and reading it on its own (Refresh, or when it's stale).
+const registerSites = () => getConfig().sharepoint.filter((s) => s.status === "connected" && !s.demo && s.projectRegister);
+const reading = new Map(); // site id → promise
+function refreshRegister(sp) {
+  if (!reading.has(sp.id)) {
+    reading.set(sp.id, refreshProjectRegister(sp).catch((e) => e.message).finally(() => reading.delete(sp.id)));
+  }
+  return reading.get(sp.id);
+}
+const REGISTER_STALE_MS = (Number(process.env.PROJECT_REGISTER_STALE_MIN) || 15) * 60000;
+function refreshStaleRegisters() {
+  for (const sp of registerSites()) {
+    const r = registerFor(sp.id);
+    if (syncing.has(sp.id) || (r?.checkedAt && Date.now() - Date.parse(r.checkedAt) < REGISTER_STALE_MS)) continue;
+    refreshRegister(sp);
   }
 }
 const syncAllSites = () => { for (const sp of getConfig().sharepoint.filter((s) => s.status === "connected")) syncSite(sp); };
@@ -149,6 +168,16 @@ const routes = {
     };
   },
   "GET /api/financials": () => idx.financials(),
+  // Project dashboards. A register read more than 15 minutes ago is re-read in the background, so
+  // an edit in Excel shows up without waiting for the 6-hourly sync.
+  "GET /api/portfolio": () => {
+    refreshStaleRegisters();
+    return portfolio();
+  },
+  "POST /api/portfolio/refresh": async () => {
+    const errors = (await Promise.all(registerSites().map(refreshRegister))).filter(Boolean);
+    return { ...portfolio(), refreshErrors: errors };
+  },
   "GET /api/monitor": () => ({ ...snapshot(), app: appServices() }),
   "GET /api/me": (req) => ({ ...req.user, publicMode: PUBLIC_MODE }),
   "POST /api/logout": (req, url, res) => {
@@ -233,7 +262,7 @@ const routes = {
       tenantId: ownCreds ? b.tenantId : "", clientId: ownCreds ? b.clientId : "", clientSecret: ownCreds ? b.clientSecret : "", demo,
       agentAccess: b.agentAccess !== false, status: "connecting", libraries: [],
       // Optional limits: only these folders are indexed (blank = whole site), and which workbook is the invoice register.
-      folders: cleanPaths(b.folders), invoiceRegister: cleanPaths(b.invoiceRegister)[0] || "",
+      folders: cleanPaths(b.folders), invoiceRegister: cleanPaths(b.invoiceRegister)[0] || "", projectRegister: cleanPaths(b.projectRegister)[0] || "",
       // listOnly: folders listed by name, their files read from SharePoint only when asked for. exclude: left out.
       listOnly: cleanPaths(b.listOnly), exclude: cleanPaths(b.exclude),
     };
@@ -326,6 +355,10 @@ async function paramRoute(req, res, url) {
     res.writeHead(200, { "Content-Type": type, "Content-Security-Policy": "sandbox", "Content-Disposition": `inline; filename="${encodeURIComponent(d.name)}"` });
     return fs.createReadStream(d.path).pipe(res);
   }
+  if ((m = url.pathname.match(/^\/api\/portfolio\/(\w+)$/)) && req.method === "GET") {
+    const d = projectDetail(m[1]);
+    return d ? json(res, 200, d) : json(res, 404, { error: "No such project" });
+  }
   if ((m = url.pathname.match(/^\/api\/projects\/(\w+)$/)) && req.method === "PATCH") {
     if (req.user.role !== "admin") return json(res, 403, { error: "Only admins can change project types" });
     const b = await readBody(req);
@@ -360,7 +393,12 @@ async function paramRoute(req, res, url) {
         sp.agentAccess = !!b.agentAccess;
         idx.updateExtraDocs(`sp-${sp.id}`, (d) => (d.agentAccess = sp.agentAccess));
       }
-      if (["folders", "invoiceRegister", "listOnly", "exclude"].some((k) => k in b)) {
+      if ("projectRegister" in b && !["folders", "invoiceRegister", "listOnly", "exclude"].some((k) => k in b)) {
+        // Only the project register changed: read it now, no full sync.
+        sp.projectRegister = cleanPaths(b.projectRegister)[0] || "";
+        await refreshRegister(sp);
+      } else if (["folders", "invoiceRegister", "listOnly", "exclude", "projectRegister"].some((k) => k in b)) {
+        if ("projectRegister" in b) sp.projectRegister = cleanPaths(b.projectRegister)[0] || "";
         if ("folders" in b) sp.folders = cleanPaths(b.folders);
         if ("listOnly" in b) sp.listOnly = cleanPaths(b.listOnly);
         if ("exclude" in b) sp.exclude = cleanPaths(b.exclude);
